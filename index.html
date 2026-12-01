@@ -364,6 +364,16 @@
 
   .section-title { font-size: 0.85rem; color: var(--ink-2); font-weight: 650; margin-top: 0.4rem; }
 
+  /* ── 補打卡 ── */
+  .fx-intro { font-size: 0.82rem; color: var(--muted); line-height: 1.5; margin-top: -0.4rem; }
+  .fx-check { display: flex; align-items: center; gap: 0.5rem; font-size: 0.88rem; color: var(--ink-2); font-weight: 500; }
+  .fx-check input { width: 1.1rem; height: 1.1rem; accent-color: var(--accent); }
+  .fix-btn {
+    background: none; border: 1px solid var(--accent); border-radius: 8px;
+    padding: 0.25rem 0.6rem; font-family: inherit; font-size: 0.8rem; font-weight: 600; color: var(--accent);
+  }
+  #fx-log:empty { display: none; }
+
   /* ── 我的班表 ── */
   .month-nav { display: flex; align-items: center; justify-content: space-between; gap: 0.5rem; }
   .month-nav button {
@@ -530,6 +540,45 @@
     </div>
 
     <div class="log" id="records-log"></div>
+
+    <!-- 補打卡：忘記打卡自己申請，主管核准才算數 -->
+    <div class="section-title">補打卡申請</div>
+    <div class="fx-intro" id="fx-intro">忘記打卡的話，在期限內可以在這裡申請，主管核准後才算數</div>
+    <button class="btn" id="fx-open">＋ 申請補打卡</button>
+
+    <div id="fx-form" style="display:none; flex-direction:column; gap:0.9rem">
+      <div class="field">
+        <label for="fx-date">哪一天</label>
+        <select id="fx-date"></select>
+        <span class="hint">晚班過午夜才下班，請選上班那天，再勾「隔天凌晨」</span>
+      </div>
+      <div class="field">
+        <label>哪一張卡</label>
+        <div class="seg" id="fx-type">
+          <button type="button" data-type="上班" class="active">上班卡</button>
+          <button type="button" data-type="下班">下班卡</button>
+        </div>
+      </div>
+      <div class="field">
+        <label for="fx-time">實際時間</label>
+        <input type="time" id="fx-time">
+        <label class="fx-check" id="fx-nextday-wrap" style="display:none">
+          <input type="checkbox" id="fx-nextday"> 隔天凌晨（過了午夜才下班）
+        </label>
+        <span class="hint">照實際到店、離店的時間填，晚於班表一樣算遲到</span>
+      </div>
+      <div class="field">
+        <label for="fx-reason">原因</label>
+        <input type="text" id="fx-reason" placeholder="例：手機沒電、忘記按">
+      </div>
+      <div id="fx-msg" style="display:none"></div>
+      <div class="btn-row">
+        <button class="btn" id="fx-cancel">取消</button>
+        <button class="btn primary" id="fx-submit">送出申請</button>
+      </div>
+    </div>
+
+    <div class="log" id="fx-log"></div>
   </div>
 
   <!-- 我的班表 -->
@@ -704,7 +753,7 @@ const CONFIG = {
 // 打開時先問 version.json 最新版是哪一版，比自己舊就換新網址重新載入
 // （網址多一個 v=版本，手機就不會再拿舊的）。每次上線要同時改這裡和 version.json。
 // ─────────────────────────────────────────────
-const PAGE_VERSION = '20261024a';
+const PAGE_VERSION = '20261202a';
 
 async function ensureLatestPage() {
   try {
@@ -965,10 +1014,16 @@ function renderContext(ctx) {
   }
 
   // 有人送假單，店長打卡時就會看到，不必特地開後台
+  // 補打卡申請也一起提醒；兩種都有時先帶去假單（點進後台兩個分頁都有數字）
   const leaveAlert = document.getElementById('leave-alert');
-  if (ctx.待審假單 > 0) {
-    document.getElementById('leave-alert-text').textContent = '有 ' + ctx.待審假單 + ' 張假單待審核';
-    leaveAlert.href = CONFIG.ADMIN_URL + '#leaves';
+  const pendingLeaves = ctx.待審假單 || 0;
+  const pendingFixes = ctx.待審補打卡 || 0;
+  if (pendingLeaves > 0 || pendingFixes > 0) {
+    const parts = [];
+    if (pendingLeaves) parts.push(pendingLeaves + ' 張假單');
+    if (pendingFixes) parts.push(pendingFixes + ' 張補打卡');
+    document.getElementById('leave-alert-text').textContent = '有 ' + parts.join('、') + '待審核';
+    leaveAlert.href = CONFIG.ADMIN_URL + (pendingLeaves ? '#leaves' : '#punchfix');
     leaveAlert.style.display = '';
   } else {
     leaveAlert.style.display = 'none';
@@ -992,13 +1047,35 @@ function renderContext(ctx) {
 function verdictTag(verdict) {
   const map = {
     '準時': 'ok', '遲到': 'warn', '早退': 'warn',
-    '未排班出勤': 'info', '請假': 'info',
+    '未排班出勤': 'info', '請假': 'info', '補打卡審核中': 'mute',
   };
   return '<span class="tag ' + (map[verdict] || 'info') + '">' + verdict + '</span>';
 }
 
+/**
+ * 今天還沒有任何卡、卻已經過了班表的一半：多半是忘了打上班卡、現在要下班。
+ * 這時按下去會記成「上班卡」，先提醒一次，讓他先去申請補打上班卡。
+ */
+function looksLikeForgotClockIn(ctx) {
+  if (!ctx || ctx.下一步 !== '上班' || (ctx.今日紀錄 && ctx.今日紀錄.length) || !ctx.今日班表) return false;
+  const toMin = function (t) { const p = String(t || '').split(':'); return p.length < 2 ? null : Number(p[0]) * 60 + Number(p[1]); };
+  const start = toMin(ctx.今日班表.上班時間), end = toMin(ctx.今日班表.下班時間);
+  if (start === null || end === null || end <= start) return false;
+  const now = new Date(new Date().toLocaleString('en-US', { timeZone: 'Asia/Taipei' }));
+  const nowMin = now.getHours() * 60 + now.getMinutes();
+  return nowMin >= start + (end - start) / 2;
+}
+
 async function doPunch() {
   const btn = document.getElementById('punch-btn');
+
+  if (looksLikeForgotClockIn(lastContext) &&
+      !confirm('你今天還沒有上班卡，這次會記成「上班卡」。\n\n' +
+               '如果是忘了打上班卡、現在要下班：請按「取消」，到「我的紀錄」申請補打上班卡，' +
+               '送出後回來就會變成下班打卡。\n\n確定現在是上班嗎？')) {
+    return;
+  }
+
   btn.disabled = true;
   btn.textContent = '打卡中…';
 
@@ -1196,8 +1273,12 @@ async function loadRecords() {
   log.innerHTML = '<div class="empty">載入中…</div>';
   show('records');
 
+  // 補打卡清單跟紀錄一起抓，紀錄上缺卡的那幾天才知道能不能直接按「補打卡」
+  const fixLoading = loadPunchFixes();
+
   try {
     const data = await api('getMyRecords', { idToken: idToken });
+    await fixLoading;
 
     document.getElementById('records-month').textContent = data.月份;
     document.getElementById('sum-days').textContent = data.出勤天數;
@@ -1213,16 +1294,211 @@ async function loadRecords() {
       const times = d.缺卡
         ? '<span style="color:var(--crit)">' + (d.上班 || '—') + ' – ' + (d.下班 || '未打卡') + '</span>'
         : d.上班 + ' – ' + d.下班;
+      // 缺卡、還在期限內、還沒送過申請 → 直接給按鈕，帶好日期和缺的那張卡
+      const missing = !d.上班 ? '上班' : !d.下班 ? '下班' : '';
+      const canFix = d.缺卡 && missing && fixCanApply(d.日期) && !fixPending(d.日期, missing);
+      const side = canFix
+        ? '<button class="fix-btn" data-date="' + d.日期 + '" data-type="' + missing + '">補打卡</button>'
+        : (d.時數 ? d.時數 + ' 時' : '');
       return '<div class="log-row">' +
         '<span class="d">' + day + '</span>' +
         '<span class="t">' + times + '</span>' +
-        '<span class="h">' + (d.時數 ? d.時數 + ' 時' : '') + '</span>' +
+        '<span class="h">' + side + '</span>' +
         '</div>';
     }).join('');
 
   } catch (err) {
-    log.innerHTML = '<div class="empty">' + err.message + '</div>';
+    log.innerHTML = '<div class="empty">' + esc(err.message) + '</div>';
   }
+}
+
+// ─────────────────────────────────────────────
+// 補打卡申請
+//
+// 期限：漏打卡那天＋N 天（後端設定，預設 2）。可選的日期由後端給，逾期的日子根本不會出現。
+// 送出後是「待審核」，店經理在後台核准才寫進打卡紀錄。
+// ─────────────────────────────────────────────
+let fixData = null;
+let fixType = '上班';
+
+const FIX_TAG = { '待審核': 'info', '已核准': 'ok', '已退回': 'warn', '已撤回': 'mute' };
+
+async function loadPunchFixes() {
+  try {
+    fixData = await api('listMyPunchFixes', { idToken: idToken });
+    renderFixIntro();
+    renderFixDates();
+    renderMyFixes();
+  } catch (err) {
+    fixData = null;
+    document.getElementById('fx-log').innerHTML = '<div class="empty">' + esc(err.message) + '</div>';
+  }
+}
+
+function fixCanApply(date) {
+  return !!fixData && date >= fixData.可申請起 && date <= fixData.可申請迄;
+}
+
+function fixPending(date, type) {
+  return !!fixData && fixData.申請.some(function (f) {
+    return f.日期 === date && f.類型 === type && (f.狀態 === '待審核' || f.狀態 === '已核准');
+  });
+}
+
+function mdw(date) {
+  const d = new Date(date + 'T00:00:00+08:00');
+  return (d.getMonth() + 1) + '/' + d.getDate() + '（' + WEEKDAYS[d.getDay()] + '）';
+}
+
+function renderFixIntro() {
+  const n = fixData.期限天數;
+  document.getElementById('fx-intro').textContent =
+    '忘記打卡的話，漏打那天起 ' + (n + 1) + ' 天內（當天＋' + n + ' 天）可以在這裡申請，主管核准後才算數。' +
+    '超過期限請直接找店經理。';
+}
+
+function renderFixDates() {
+  const opts = [];
+  for (let d = fixData.可申請迄; d >= fixData.可申請起; d = shiftDate(d, -1)) {
+    const label = mdw(d) + (d === fixData.可申請迄 ? ' 今天' : d === shiftDate(fixData.可申請迄, -1) ? ' 昨天' : '');
+    opts.push('<option value="' + d + '">' + label + '</option>');
+  }
+  document.getElementById('fx-date').innerHTML = opts.join('');
+}
+
+function shiftDate(date, n) {
+  const d = new Date(date + 'T00:00:00Z');
+  d.setUTCDate(d.getUTCDate() + n);
+  return d.toISOString().slice(0, 10);
+}
+
+function renderMyFixes() {
+  const log = document.getElementById('fx-log');
+  const list = fixData ? fixData.申請 : [];
+  if (!list.length) { log.innerHTML = ''; return; }
+
+  log.innerHTML = list.map(function (f) {
+    const note = f.狀態 === '已退回' && f.退回原因
+      ? '<div class="d" style="grid-column:1/-1">退回原因：' + esc(f.退回原因) + '</div>'
+      : '';
+    return '<div class="log-row" style="grid-template-columns:1fr auto">' +
+      '<div><div class="t">' + esc(mdw(f.日期)) + ' ' + esc(f.類型) + '卡 ' +
+        (f.隔天凌晨 ? '隔天 ' : '') + esc(f.時間) + '</div>' +
+        '<div class="d">' + esc(f.原因 || '') + '</div></div>' +
+      '<div class="leave-side">' +
+        '<span class="tag ' + (FIX_TAG[f.狀態] || 'info') + '">' + esc(f.狀態) + '</span>' +
+        (f.狀態 === '待審核'
+          ? '<button class="withdraw-btn" data-fix="' + esc(f.單號) + '">撤回</button>'
+          : '') +
+      '</div>' + note + '</div>';
+  }).join('');
+}
+
+function setFixType(type) {
+  fixType = type;
+  document.querySelectorAll('#fx-type button').forEach(function (b) {
+    b.classList.toggle('active', b.dataset.type === type);
+  });
+  document.getElementById('fx-nextday-wrap').style.display = type === '下班' ? '' : 'none';
+  if (type !== '下班') document.getElementById('fx-nextday').checked = false;
+}
+
+function openFixForm(date, type) {
+  if (!fixData) { alert('補打卡資料還沒載入，請稍後再試'); return; }
+  if (date && fixCanApply(date)) document.getElementById('fx-date').value = date;
+  setFixType(type || '上班');
+  document.getElementById('fx-time').value = '';
+  document.getElementById('fx-reason').value = '';
+  showFixMsg('');
+  document.getElementById('fx-form').style.display = 'flex';
+  document.getElementById('fx-open').style.display = 'none';
+  document.getElementById('fx-form').scrollIntoView({ behavior: 'smooth', block: 'start' });
+}
+
+function closeFixForm() {
+  document.getElementById('fx-form').style.display = 'none';
+  document.getElementById('fx-open').style.display = '';
+}
+
+function showFixMsg(text, isError) {
+  const el = document.getElementById('fx-msg');
+  if (!text) { el.style.display = 'none'; return; }
+  el.textContent = text;
+  el.style.display = '';
+  el.className = isError ? 'msg error' : 'msg ok';
+}
+
+document.getElementById('fx-open').addEventListener('click', function () { openFixForm(); });
+document.getElementById('fx-cancel').addEventListener('click', closeFixForm);
+document.getElementById('fx-type').addEventListener('click', function (e) {
+  const btn = e.target.closest('button');
+  if (btn) setFixType(btn.dataset.type);
+});
+
+// 紀錄上缺卡那天的「補打卡」按鈕
+document.getElementById('records-log').addEventListener('click', function (e) {
+  const btn = e.target.closest('.fix-btn');
+  if (btn) openFixForm(btn.dataset.date, btn.dataset.type);
+});
+
+document.getElementById('fx-submit').addEventListener('click', async function () {
+  const btn = this;
+  const time = document.getElementById('fx-time').value;
+  const reason = document.getElementById('fx-reason').value.trim();
+  if (!time) { showFixMsg('請填寫實際時間', true); return; }
+  if (!reason) { showFixMsg('請填寫原因', true); return; }
+
+  btn.disabled = true;
+  btn.textContent = '送出中…';
+  showFixMsg('');
+
+  try {
+    await api('submitPunchFix', {
+      idToken: idToken,
+      params: {
+        日期: document.getElementById('fx-date').value,
+        類型: fixType,
+        時間: time,
+        隔天凌晨: document.getElementById('fx-nextday').checked,
+        原因: reason,
+      },
+    });
+    closeFixForm();
+    await loadRecords();
+    showFixToast('已送出，等主管審核');
+  } catch (err) {
+    showFixMsg(err.message, true);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = '送出申請';
+  }
+});
+
+// 待審核的可以自己撤回
+document.getElementById('fx-log').addEventListener('click', async function (e) {
+  const btn = e.target.closest('.withdraw-btn');
+  if (!btn) return;
+  if (!confirm('確定要撤回這張補打卡申請嗎？')) return;
+
+  btn.disabled = true;
+  btn.textContent = '撤回中…';
+  try {
+    await api('withdrawPunchFix', { idToken: idToken, fixId: btn.dataset.fix });
+    await loadRecords();
+    showFixToast('已撤回');
+  } catch (err) {
+    alert(err.message);
+    btn.disabled = false;
+    btn.textContent = '撤回';
+  }
+});
+
+/** 送出、撤回後清單會重畫，訊息放在表單外面的位置，不然看不到。 */
+function showFixToast(text) {
+  const intro = document.getElementById('fx-intro');
+  const old = intro.textContent;
+  intro.innerHTML = '<span class="tag ok">' + esc(text) + '</span>';
+  setTimeout(function () { if (fixData) renderFixIntro(); else intro.textContent = old; }, 4000);
 }
 
 // ─────────────────────────────────────────────

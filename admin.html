@@ -367,6 +367,7 @@
       <button data-view="shifts">班別</button>
       <button data-view="monthly">月統計</button>
       <button data-view="leaves">假單<span class="badge hidden" id="leave-badge"></span></button>
+      <button data-view="punchfix">補打卡<span class="badge hidden" id="fix-badge"></span></button>
       <button data-view="employees">員工</button>
       <button data-view="venues">場館</button>
       <button data-view="lottery">抽獎活動</button>
@@ -509,6 +510,32 @@
           <button class="btn primary" id="btn-add-leave">代員工建立</button>
         </div>
         <div class="scroll"><table id="leave-table"></table></div>
+      </div>
+    </section>
+
+    <!-- 補打卡 -->
+    <section class="view" id="view-punchfix">
+      <div class="panel">
+        <div class="panel-head">
+          <h2>待審核補打卡</h2>
+          <span class="count" id="fix-pending-count">—</span>
+          <button class="btn sm" id="fix-reload">重新整理</button>
+        </div>
+        <div class="msg" style="background:var(--surface);border:1px solid var(--rule);font-size:0.85rem;color:var(--ink-2);line-height:1.6;margin:0 0 0.8rem">
+          員工忘記打卡，在 LINE 送出的申請。核准後才會寫進打卡紀錄，時間晚於班表一樣算遲到；不算咖啡抽獎的籤。
+          超過期限（漏打那天＋2 天）的員工無法申請，請在「今日出勤」用主管補登處理——<strong>逾期不能直接記曠職或扣薪</strong>，要先查證當天有沒有來上班。
+        </div>
+        <div class="scroll"><table id="fix-pending-table"></table></div>
+      </div>
+
+      <div class="panel">
+        <div class="panel-head">
+          <h2>補打卡紀錄</h2>
+          <select id="fix-store"></select>
+          <input type="month" id="fix-month">
+          <button class="btn" id="fix-query">查詢</button>
+        </div>
+        <div class="scroll"><table id="fix-table"></table></div>
       </div>
     </section>
 
@@ -1107,11 +1134,19 @@ async function enterApp() {
   $('monthly-month').value = monthStr();
   $('sched-month').value = monthStr();
   $('leave-month').value = monthStr();
+  $('fix-month').value = monthStr();
   $('lottery-month').value = monthStr();
 
   // 從打卡頁的「待審假單」提醒點進來，直接開假單分頁
   if (location.hash === '#leaves') {
     document.querySelector('#nav button[data-view="leaves"]').click();
+    loadPendingLeaveCount();
+    loadPendingFixCount();
+    return;
+  }
+  // 從補打卡的 LINE 通知點進來
+  if (location.hash === '#punchfix') {
+    document.querySelector('#nav button[data-view="punchfix"]').click();
     loadPendingLeaveCount();
     return;
   }
@@ -1120,6 +1155,7 @@ async function enterApp() {
 
   // 一進後台就把待審張數撈回來標在分頁上，跟打卡頁的提醒是同一個數字
   loadPendingLeaveCount();
+  loadPendingFixCount();
 }
 
 function fillStoreSelects() {
@@ -1139,6 +1175,7 @@ function fillStoreSelects() {
   $('emp-store').innerHTML = all + allOpts;
   $('pattern-store').innerHTML = all + opts;
   $('leave-store').innerHTML = all + allOpts;
+  $('fix-store').innerHTML = all + allOpts;
 
   // 班表以單店為單位排，本來就不提供「全部分店」
   $('sched-store').innerHTML = opts;
@@ -1156,7 +1193,7 @@ function fillStoreSelects() {
     $('sched-store').value = session.employee.所屬店;
     if (!isOwner()) {
       ['daily-store', 'monthly-store', 'emp-store', 'pattern-store', 'gen-store',
-       'ne-store', 'leave-store']
+       'ne-store', 'leave-store', 'fix-store']
         .forEach(function (id) { $(id).value = session.employee.所屬店; });
     }
   }
@@ -1191,7 +1228,7 @@ $('nav').addEventListener('click', function (e) {
   const loaders = {
     daily: loadDaily, monthly: loadMonthly, schedule: loadSchedule,
     shifts: loadShifts, employees: loadEmployees, venues: loadVenues, audit: loadAudit,
-    leaves: loadLeaves, lottery: loadLottery,
+    leaves: loadLeaves, lottery: loadLottery, punchfix: loadPunchFixes,
   };
 
   if (!loaders[view]) return;
@@ -1305,7 +1342,7 @@ async function loadMonthly() {
 
     table.innerHTML =
       '<thead><tr><th>姓名</th><th>店</th><th class="num">出勤天數</th><th class="num">總時數</th>' +
-      '<th class="num">遲到</th><th class="num">早退</th><th class="num" title="當天只打了上班卡或只打了下班卡">未打卡</th>' +
+      '<th class="num">遲到</th><th class="num">早退</th><th class="num" title="缺上班卡：只打了下班卡；缺下班卡：只打了上班卡；整天沒打：有排班、沒請假、整天沒打卡（同待確認缺勤）">未打卡</th><th class="num" title="員工自己申請、主管核准的補打卡張數（主管補登不算）">補打卡</th>' +
       '<th class="num" title="有排班、沒請假、整天沒打卡。記事假或曠職由總經理決定">待確認缺勤</th>' +
       '<th class="num">請假</th>' +
       (hasPayout ? '<th class="num" title="這個月特休到期或離職，沒休完要折現的時數">特休折現</th>' : '') +
@@ -1320,7 +1357,8 @@ async function loadMonthly() {
           '<td class="num">' + r.總時數 + '</td>' +
           '<td class="num">' + countWithMinutes(r.遲到次數, r.遲到分鐘) + '</td>' +
           '<td class="num">' + countWithMinutes(r.早退次數, r.早退分鐘) + '</td>' +
-          '<td class="num">' + (r.缺卡天數 ? '<span class="tag crit">' + r.缺卡天數 + '</span>' : '0') + '</td>' +
+          missCell(r) +
+          '<td class="num">' + (r.補打卡次數 ? '<span class="tag warn">' + r.補打卡次數 + '</span>' : '0') + '</td>' +
           '<td class="num">' + (r.待確認缺勤天數
             ? '<span class="tag crit">' + r.待確認缺勤天數 + ' 天</span> <span class="sub">' + r.待確認缺勤時數 + ' 小時</span>'
             : '0') + '</td>' +
@@ -1338,6 +1376,19 @@ async function loadMonthly() {
 }
 
 /** 請假格子：上面是合計時數，下面小字列出各假別，例如「特別休假 8・事假 4」。 */
+/** 未打卡：分成缺上班卡、缺下班卡、整天沒打（整天＝待確認缺勤的天數） */
+function missCell(r) {
+  const parts = [
+    ['缺上班卡', r.缺上班卡天數 || 0],
+    ['缺下班卡', r.缺下班卡天數 || 0],
+    ['整天沒打', r.待確認缺勤天數 || 0],
+  ].filter(function (p) { return p[1] > 0; });
+  if (!parts.length) return '<td class="num">0</td>';
+  const total = parts.reduce(function (sum, p) { return sum + p[1]; }, 0);
+  return '<td class="num"><span class="tag crit">' + total + '</span>' +
+    parts.map(function (p) { return '<div class="sub">' + p[0] + ' ' + p[1] + '</div>'; }).join('') + '</td>';
+}
+
 function leaveCell(r) {
   if (!r.請假時數) return '<td class="num">0</td>';
   const detail = Object.keys(r.請假明細 || {}).map(function (name) {
@@ -2673,6 +2724,157 @@ $('nl-submit').addEventListener('click', async function () {
   }
 });
 
+// ── 補打卡 ────────────────────────────────────────────
+//
+// 員工在 LINE 送的補打卡申請。核准才寫進打卡紀錄（來源「員工補打卡」），
+// 審核權限跟假單一樣：店經理審自己店的場館教練，主管的單由最高權限審。
+
+const FIX_TAG = { '待審核': 'info', '已核准': 'ok', '已退回': 'warn', '已撤回': 'mute' };
+
+async function loadPunchFixes() {
+  await Promise.all([loadPendingFixes(), loadFixHistory()]);
+}
+
+async function loadPendingFixCount() {
+  try {
+    const list = await api('listPendingPunchFixes');
+    updateFixBadge(list.length);
+  } catch (err) {
+    // 拿不到就算了，不要為了一個數字擋住整個後台
+  }
+}
+
+function updateFixBadge(count) {
+  const badge = $('fix-badge');
+  badge.textContent = count || '';
+  badge.classList.toggle('hidden', !count);
+}
+
+/** 「2026-12-01」→「12/01（二）」 */
+function fixDay(date) {
+  const d = new Date(date + 'T00:00:00+08:00');
+  return date.slice(5).replace('-', '/') + '（' + '日一二三四五六'[d.getDay()] + '）';
+}
+
+function fixTimeText(f) {
+  return f.類型 + '卡 ' + (f.隔天凌晨 ? '隔天 ' : '') + f.時間;
+}
+
+async function loadPendingFixes() {
+  const table = $('fix-pending-table');
+  table.innerHTML = '<tbody><tr><td class="empty">載入中…</td></tr></tbody>';
+
+  try {
+    const list = await api('listPendingPunchFixes');
+    updateFixBadge(list.length);
+    $('fix-pending-count').textContent = list.length + ' 張';
+
+    if (!list.length) {
+      table.innerHTML = '<tbody><tr><td class="empty">沒有待審核的補打卡</td></tr></tbody>';
+      return;
+    }
+
+    table.innerHTML =
+      '<thead><tr><th>送出</th><th>姓名</th><th>店</th><th>哪一天</th><th>申請補的卡</th>' +
+      '<th>當天班表</th><th>當天已有的卡</th><th>原因</th><th></th></tr></thead><tbody>' +
+      list.map(function (f) {
+        // 晚於班表上班時間的上班卡，核准後會記遲到——先標出來，主管心裡有數
+        const shiftStart = /^\d{2}:\d{2}/.test(f.班表) ? f.班表.slice(0, 5) : '';
+        const late = f.類型 === '上班' && shiftStart && f.時間 > shiftStart;
+        return '<tr>' +
+          '<td class="mono">' + esc(shortDateTime(f.建立時間)) + '</td>' +
+          '<td>' + esc(fullName(f)) + '</td>' +
+          '<td>' + esc(storeName(f.所屬店)) + '</td>' +
+          '<td class="mono">' + esc(fixDay(f.日期)) + '</td>' +
+          '<td class="mono">' + esc(fixTimeText(f)) +
+            (late ? ' <span class="tag warn">會記遲到</span>' : '') + '</td>' +
+          '<td class="mono">' + esc(f.班表 || '') + '</td>' +
+          '<td class="mono">' + (f.當天打卡 && f.當天打卡.length
+            ? esc(f.當天打卡.join('、')) : '<span class="sub">沒有</span>') + '</td>' +
+          '<td>' + esc(f.原因 || '') + '</td>' +
+          '<td class="actions">' +
+            '<button class="btn sm" data-approve="' + esc(f.單號) + '" data-name="' + esc(fullName(f)) +
+              '" data-info="' + esc(fixDay(f.日期) + ' ' + fixTimeText(f)) + '">核准</button>' +
+            '<button class="btn sm danger" data-reject="' + esc(f.單號) +
+              '" data-name="' + esc(fullName(f)) + '">退回</button>' +
+          '</td></tr>';
+      }).join('') + '</tbody>';
+
+  } catch (err) {
+    table.innerHTML = '<tbody><tr><td class="empty">' + esc(err.message) + '</td></tr></tbody>';
+  }
+}
+
+async function loadFixHistory() {
+  const table = $('fix-table');
+  table.innerHTML = '<tbody><tr><td class="empty">載入中…</td></tr></tbody>';
+
+  try {
+    const list = await api('listPunchFixes', {
+      storeCode: $('fix-store').value,
+      month: $('fix-month').value,
+    });
+
+    if (!list.length) {
+      table.innerHTML = '<tbody><tr><td class="empty">這個月份沒有補打卡申請</td></tr></tbody>';
+      return;
+    }
+
+    table.innerHTML =
+      '<thead><tr><th>姓名</th><th>店</th><th>哪一天</th><th>補的卡</th><th>原因</th>' +
+      '<th>狀態</th><th>審核</th><th>退回原因</th></tr></thead><tbody>' +
+      list.map(function (f) {
+        return '<tr>' +
+          '<td>' + esc(fullName(f)) + '</td>' +
+          '<td>' + esc(storeName(f.所屬店)) + '</td>' +
+          '<td class="mono">' + esc(fixDay(f.日期)) + '</td>' +
+          '<td class="mono">' + esc(fixTimeText(f)) + '</td>' +
+          '<td>' + esc(f.原因 || '') + '</td>' +
+          '<td><span class="tag ' + (FIX_TAG[f.狀態] || 'info') + '">' + esc(f.狀態) + '</span></td>' +
+          '<td>' + esc(f.審核人 || '') + '</td>' +
+          '<td>' + esc(f.退回原因 || '') + '</td>' +
+          '</tr>';
+      }).join('') + '</tbody>';
+
+  } catch (err) {
+    table.innerHTML = '<tbody><tr><td class="empty">' + esc(err.message) + '</td></tr></tbody>';
+  }
+}
+
+$('fix-reload').addEventListener('click', loadPendingFixes);
+$('fix-query').addEventListener('click', loadFixHistory);
+
+$('fix-pending-table').addEventListener('click', async function (e) {
+  const btn = e.target.closest('button');
+  if (!btn) return;
+
+  if (btn.dataset.approve) {
+    if (!confirm('核准「' + btn.dataset.name + '」的補打卡？\n\n' + btn.dataset.info +
+                 '\n\n核准後會寫進打卡紀錄，時間晚於班表一樣算遲到。')) return;
+    btn.disabled = true;
+    try {
+      const r = await api('approvePunchFix', { fixId: btn.dataset.approve });
+      invalidateViews();
+      toast('已核准' + (r.判定 && r.判定 !== '準時' ? '（' + r.判定 + '）' : ''));
+      loadPunchFixes();
+    } catch (err) { alert(err.message); btn.disabled = false; }
+    return;
+  }
+
+  if (btn.dataset.reject) {
+    const reason = prompt('退回「' + btn.dataset.name + '」的補打卡，原因是？\n\n' +
+                          '員工會在 LINE 看到這段說明。退回後要重新送一張。');
+    if (reason === null || !reason.trim()) return;
+    btn.disabled = true;
+    try {
+      await api('rejectPunchFix', { fixId: btn.dataset.reject, reason: reason.trim() });
+      invalidateViews();
+      toast('已退回');
+      loadPunchFixes();
+    } catch (err) { alert(err.message); btn.disabled = false; }
+  }
+});
+
 // ── 咖啡抽獎 ──────────────────────────────────────────
 //
 // 籤數、資格、抽獎都在後端算。每月抽獎日起第一個打開系統的人會觸發自動抽，
@@ -3302,7 +3504,7 @@ applyTheme(localStorage.getItem('clockin_theme') || 'light');
 // 打開時先問 version.json 最新版是哪一版，比自己舊就換新網址重新載入
 // （網址多一個 v=版本，手機就不會再拿舊的）。每次上線要同時改這裡和 version.json。
 // ─────────────────────────────────────────────
-const PAGE_VERSION = '20261024a';
+const PAGE_VERSION = '20261202a';
 
 async function ensureLatestPage() {
   try {
